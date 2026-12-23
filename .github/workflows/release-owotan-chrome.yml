@@ -1,0 +1,106 @@
+# Builds the Chrome zip and publishes it as a release of this repository. Run it by hand from the Actions tab.
+# It uploads nothing to the browser stores: events caused by GITHUB_TOKEN don't start other workflows, so neither the
+# tag nor the release starts the store workflows from upstream.
+name: Release OwOtan for Chrome
+on:
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: release-owotan-chrome
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    permissions:
+      contents: write
+    env:
+      EMSDK_VERSION: "7.0.5"
+      CMAKE_VERSION: "3.31.10"
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+
+      - name: Choose version
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          date=$(date -u +%y.%-m.%-d)
+          tags=$(gh api --paginate "repos/$GITHUB_REPOSITORY/git/matching-refs/tags/v$date" --jq '.[].ref')
+          counter=0
+          tag="v$date"
+          while grep -qxF "refs/tags/$tag" <<< "$tags"; do
+            counter=$((counter + 1))
+            tag="v$date-$counter"
+          done
+          {
+            echo "TAG=$tag"
+            echo "VERSION=$date.$counter"
+            echo "ZIP=owotan-chrome-${tag#v}.zip"
+          } >> "$GITHUB_ENV"
+
+      - name: Setup node
+        uses: actions/setup-node@v7
+        with:
+          node-version-file: "package.json"
+
+      - name: Install dependencies
+        run: npm ci
+
+      # hoshidicts needs CMake 3.31
+      - name: Install CMake and Ninja
+        run: |
+          python3 -m venv "$RUNNER_TEMP/venv"
+          "$RUNNER_TEMP/venv/bin/pip" install "cmake==$CMAKE_VERSION" ninja
+          echo "$RUNNER_TEMP/venv/bin" >> "$GITHUB_PATH"
+
+      - name: Install Emscripten
+        run: |
+          git clone --depth 1 --branch "$EMSDK_VERSION" https://github.com/emscripten-core/emsdk "$RUNNER_TEMP/emsdk"
+          "$RUNNER_TEMP/emsdk/emsdk" install "$EMSDK_VERSION"
+          "$RUNNER_TEMP/emsdk/emsdk" activate "$EMSDK_VERSION"
+          echo "$RUNNER_TEMP/emsdk/upstream/emscripten" >> "$GITHUB_PATH"
+
+      - name: Build hoshidicts
+        run: npm run build:hoshidicts
+
+      - name: Build MeCab
+        run: npm run build:mecab
+
+      - name: Build Legal
+        run: npm run license-report:html
+
+      - name: Build
+        run: |
+          npm run build -- chrome --version "$VERSION"
+          mv builds/yomitan-chrome.zip "$ZIP"
+          unzip -p "$ZIP" manifest.json | jq -e --arg version "$VERSION" '.version == $version'
+
+      - name: Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          cat > "$RUNNER_TEMP/notes.md" <<EOF
+          OwOtan for Chrome and other Chromium browsers, built from ${GITHUB_SHA::7}.
+
+          ## Install
+
+          1. Download \`$ZIP\` below and unzip it into a folder you will keep.
+          2. Open \`chrome://extensions\` and turn on **Developer mode**.
+          3. Click **Load unpacked** and select the folder that contains \`manifest.json\`.
+
+          Chrome loads the extension from that folder, so don't delete it. There are no automatic updates: to update, replace the files in the same folder with a newer release and click the reload button in \`chrome://extensions\`.
+
+          OwOtan's settings and dictionaries are separate from Yomitan's. If you have both installed, turn one off so that two popups don't open.
+
+          See [CHANGES-FROM-YOMITAN.md]($GITHUB_SERVER_URL/$GITHUB_REPOSITORY/blob/$TAG/CHANGES-FROM-YOMITAN.md) for what differs from Yomitan.
+
+          SHA-256: \`$(sha256sum "$ZIP" | cut -d' ' -f1)\`
+          EOF
+          gh release create "$TAG" "$ZIP" \
+            --repo "$GITHUB_REPOSITORY" \
+            --target "$GITHUB_SHA" \
+            --title "OwOtan ${TAG#v} for Chrome" \
+            --notes-file "$RUNNER_TEMP/notes.md" \
+            --latest
